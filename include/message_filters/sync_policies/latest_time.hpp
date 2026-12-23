@@ -35,10 +35,10 @@
  * whenever a new one is received. This is essentially an upsampling of slower messages using a
  * zero-order hold (no interpolation).
 
- * \section usage USAGE
+ * \section latest_time_usage USAGE
  * Example usage would be:
 \verbatim
-typedef LatestTime<sensor_msgs::CameraInfo, sensor_msgs::Image, sensor_msgs::Image> latest_policy;
+using latest_policy = LatestTime<sensor_msgs::CameraInfo, sensor_msgs::Image, sensor_msgs::Image>;
 Synchronizer<latest_policy> sync_policies(latest_policy(), caminfo_sub, limage_sub, rimage_sub);
 sync_policies.registerCallback(callback);
 \endverbatim
@@ -46,9 +46,19 @@ sync_policies.registerCallback(callback);
  * May also take an instance of a `rclcpp::Clock::SharedPtr` from `rclpp::Node::get_clock()`
  * to use the node's time source (e.g. sim time) as in:
 \verbatim
-typedef LatestTime<sensor_msgs::CameraInfo, sensor_msgs::Image, sensor_msgs::Image> latest_policy;
+using latest_policy = LatestTime<sensor_msgs::CameraInfo, sensor_msgs::Image, sensor_msgs::Image>;
 Synchronizer<latest_policy> sync_policies(latest_policy(node->get_clock()), caminfo_sub, limage_sub, rimage_sub);
 sync_policies.registerCallback(callback);
+\endverbatim
+
+ * The rate estimation filters can be tuned with a RateConfig, either one shared by all
+ * message types or one per message type, in message order:
+\verbatim
+latest_policy::RateConfig caminfo_config{0.9, 0.3, 10.0};
+latest_policy::RateConfig image_config{0.5, 0.3, 5.0};
+Synchronizer<latest_policy> sync_policies(
+  latest_policy(node->get_clock(), caminfo_config, image_config, image_config),
+  caminfo_sub, limage_sub, rimage_sub);
 \endverbatim
 
  * The callback is then of the form:
@@ -62,16 +72,22 @@ void callback(const sensor_msgs::CameraInfo::ConstPtr &, const sensor_msgs::Imag
 #define MESSAGE_FILTERS__SYNC_POLICIES__LATEST_TIME_HPP_
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
+#include <cstddef>
 #include <memory>
+#include <mutex>
 #include <numeric>
+#include <stdexcept>
 #include <tuple>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
-#include <rclcpp/rclcpp.hpp>
+#include <rclcpp/clock.hpp>
+#include <rclcpp/logging.hpp>
+#include <rclcpp/time.hpp>
 
-#include "message_filters/message_traits.hpp"
-#include "message_filters/null_types.hpp"
 #include "message_filters/signal9.hpp"
 #include "message_filters/synchronizer.hpp"
 
@@ -84,19 +100,19 @@ namespace sync_policies
 template<typename ... M>
 struct LatestTime : public PolicyBase<M...>
 {
-  typedef Synchronizer<LatestTime> Sync;
-  typedef PolicyBase<M...> Super;
-  typedef typename Super::Messages Messages;
-  typedef typename Super::Signal Signal;
-  typedef typename Super::Events Events;
-  typedef typename Super::RealTypeCount RealTypeCount;
+  using Sync = Synchronizer<LatestTime>;
+  using Super = PolicyBase<M...>;
+  using Messages = typename Super::Messages;
+  using Signal = typename Super::Signal;
+  using Events = typename Super::Events;
+  using RealTypeCount = typename Super::RealTypeCount;
 
   /// \brief filter coeffs and error margin factor:
   /// <rate_ema_alpha, error_ema_alpha, rate_step_change_margin_factor>
-  typedef std::tuple<double, double, double> RateConfig;
+  using RateConfig = std::tuple<double, double, double>;
 
   LatestTime()
-  : LatestTime(rclcpp::Clock::SharedPtr(new rclcpp::Clock(RCL_ROS_TIME)))
+  : LatestTime(std::make_shared<rclcpp::Clock>(RCL_ROS_TIME))
   {
   }
 
@@ -104,6 +120,28 @@ struct LatestTime : public PolicyBase<M...>
   : parent_(0),
     ros_clock_{clock}
   {
+    // Placeholders until each message type's first message arrives; they are never used for
+    // timing, so they do not depend on the clock (which may not be set yet).
+    rates_.resize(RealTypeCount::value, Rate(rclcpp::Time()));
+  }
+
+  /// \brief Use the same RateConfig for every message type.
+  LatestTime(rclcpp::Clock::SharedPtr clock, const RateConfig & config)
+  : LatestTime(clock)
+  {
+    rate_configs_.assign(1U, config);
+  }
+
+  /// \brief Use a separate RateConfig for each message type, in message order.
+  template<typename ... Configs>
+  requires (std::is_convertible_v<const Configs &, RateConfig>&& ...)
+  LatestTime(rclcpp::Clock::SharedPtr clock, const Configs &... configs)
+  : LatestTime(clock)
+  {
+    static_assert(
+      sizeof...(Configs) == RealTypeCount::value,
+      "LatestTime needs one RateConfig per message type");
+    rate_configs_ = {RateConfig(configs)...};
   }
 
   LatestTime(const LatestTime & e)
@@ -116,6 +154,7 @@ struct LatestTime : public PolicyBase<M...>
     parent_ = rhs.parent_;
     events_ = rhs.events_;
     rates_ = rhs.rates_;
+    rate_configs_ = rhs.rate_configs_;
     ros_clock_ = rhs.ros_clock_;
 
     return *this;
@@ -126,23 +165,32 @@ struct LatestTime : public PolicyBase<M...>
     parent_ = parent;
   }
 
+  [[deprecated("pass one RateConfig per message type to the LatestTime constructor instead")]]
   void setRateConfigPerMessage(const std::vector<RateConfig> & configs)
   {
+    if (configs.size() != 1U && configs.size() != RealTypeCount::value) {
+      RCLCPP_ERROR(
+        rclcpp::get_logger("message_filters"),
+        "RateConfig vector size must be 1 or match the number of message types");
+      return;
+    }
     rate_configs_.assign(configs.begin(), configs.end());
   }
 
+  [[deprecated("pass the RateConfig to the LatestTime constructor instead")]]
   void setRateConfig(const RateConfig & config)
   {
     rate_configs_.assign(1U, config);
   }
 
+  [[deprecated("pass the clock to the LatestTime constructor instead")]]
   void setClock(rclcpp::Clock::SharedPtr clock)
   {
     ros_clock_ = clock;
   }
 
   template<int i>
-  void add(const typename std::tuple_element<i, Events>::type & evt)
+  void add(const std::tuple_element_t<i, Events> & evt)
   {
     assert(parent_);
 
@@ -172,7 +220,7 @@ private:
   template<int i>
   void initialize_rate()
   {
-    if (rate_configs_.size() > 0U) {
+    if (!rate_configs_.empty()) {
       double rate_ema_alpha{Rate::DEFAULT_RATE_EMA_ALPHA};
       double error_ema_alpha{Rate::DEFAULT_ERROR_EMA_ALPHA};
       double rate_step_change_margin_factor{Rate::DEFAULT_MARGIN_FACTOR};
@@ -187,14 +235,13 @@ private:
           error_ema_alpha,
           rate_step_change_margin_factor) = rate_configs_[0U];
       }
-      rates_.push_back(
-        Rate(
-          ros_clock_->now(),
-          rate_ema_alpha,
-          error_ema_alpha,
-          rate_step_change_margin_factor));
+      rates_[i] = Rate(
+        ros_clock_->now(),
+        rate_ema_alpha,
+        error_ema_alpha,
+        rate_step_change_margin_factor);
     } else {
-      rates_.push_back(Rate(ros_clock_->now()));
+      rates_[i] = Rate(ros_clock_->now());
     }
   }
 
@@ -264,11 +311,11 @@ private:
           step_change_detected = false;
         } else {
           if (do_error_init) {
-            error = fabs(hz - 1.0 / period);
+            error = std::abs(hz - 1.0 / period);
             do_error_init = false;
           } else {
             // check if rate is some multiple of mean error from mean
-            if (fabs(hz - 1.0 / period) > rate_step_change_margin_factor * error) {
+            if (std::abs(hz - 1.0 / period) > rate_step_change_margin_factor * error) {
               // detected step change in rate so reset
               do_hz_init = true;
               do_error_init = true;
@@ -276,7 +323,7 @@ private:
               continue;
             }
             // on-line mean error from mean
-            error = error_ema_alpha * fabs(hz - 1.0 / period) + (1.0 - error_ema_alpha) * error;
+            error = error_ema_alpha * std::abs(hz - 1.0 / period) + (1.0 - error_ema_alpha) * error;
           }
           hz = rate_ema_alpha / period + (1.0 - rate_ema_alpha) * hz;
         }
@@ -335,16 +382,15 @@ private:
 
     // use fastest message that isn't late as pivot
     for (size_t pivot : sorted_idx) {
+      if (rates_[pivot].hz <= 0.0) {
+        // haven't calculated rate for this message yet
+        continue;
+      }
+
       double period = (now - rates_[pivot].prev).seconds();
       if (period == 0.0) {
-        if (rates_[pivot].hz > 0.0) {
-          // we just updated updated this one,
-          // and it's fastest, so use as pivot
-          return static_cast<int>(pivot);
-        } else {
-          // haven't calculated rate for this message yet
-          continue;
-        }
+        // we just updated this one, and it's fastest, so use as pivot
+        return static_cast<int>(pivot);
       }
 
       if (!rates_[pivot].do_error_init) {
@@ -357,13 +403,8 @@ private:
         }
       }
 
-      if (rates_[pivot].hz > 0.0) {
-        // found fastest message with a calculated rate
-        return static_cast<int>(pivot);
-      } else {
-        // haven't calculated rate for this message yet
-        continue;
-      }
+      // found fastest message with a calculated rate
+      return static_cast<int>(pivot);
     }
     return NO_PIVOT;
   }
